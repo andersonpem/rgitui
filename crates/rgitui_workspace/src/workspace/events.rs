@@ -1280,7 +1280,7 @@ pub(super) fn subscribe_project(
                     // and only for a commit list not already looked at.
                     let fresh_list =
                         !std::sync::Weak::ptr_eq(&authors_resolved_for, &Arc::downgrade(&commits));
-                    let authors: Vec<String> = if fresh_list {
+                    let authors: Vec<String> = if fresh_list && rgitui_ui::avatars_enabled(cx) {
                         authors_resolved_for = Arc::downgrade(&commits);
                         let mut seen: std::collections::HashSet<&str> =
                             std::collections::HashSet::new();
@@ -1296,7 +1296,9 @@ pub(super) fn subscribe_project(
                         commits, has_more, branches, tags, remotes, stashes, worktrees, authors,
                     )
                 };
-                crate::avatar_resolver::resolve_avatars(authors, cx);
+                if rgitui_ui::avatars_enabled(cx) {
+                    crate::avatar_resolver::resolve_avatars(authors, cx);
+                }
 
                 let worktree_graph_infos = build_worktree_graph_infos(&worktrees);
                 let worktrees_for_sidebar = worktrees.clone();

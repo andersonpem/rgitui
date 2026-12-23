@@ -10,7 +10,7 @@ use rgitui_settings::current_git_auth_runtime;
 
 use crate::types::*;
 
-use super::auth::inject_https_credentials;
+use super::auth::{inject_https_credentials, redact_url_credentials};
 use super::autostash::{pending_autostash, restore_autostash, AutostashRestore};
 use super::checkout::{checkout_in, CheckedOut};
 use super::failure::{failure, failure_of, OperationFailure};
@@ -2237,7 +2237,11 @@ impl GitProject {
         path: &std::path::Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!("clone_repo: url={}, path={}", url, path.display());
+        log::info!(
+            "clone_repo: url={}, path={}",
+            redact_url_credentials(url),
+            path.display()
+        );
         let url = url.to_string();
         let path = path.to_path_buf();
         let operation_id = self.begin_operation(

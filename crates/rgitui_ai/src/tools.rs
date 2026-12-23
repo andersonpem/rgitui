@@ -643,8 +643,17 @@ fn execute_get_file_content(repo_path: &Path, relative_path: &str) -> Result<Str
     // inside the repo that resolves onto `.git/config` would otherwise pass
     // the name check above.
     if let Ok(resolved) = canonical_file.strip_prefix(&canonical_repo) {
-        if let Some(reason) = denied_path(&resolved.to_string_lossy()) {
+        let resolved = resolved.to_string_lossy();
+        if let Some(reason) = denied_path(&resolved) {
             return Err(reason.message(relative_path));
+        }
+        // A tracked symlink pointing at an ignored file would otherwise read
+        // the local secret the ignore rule exists to keep out of git.
+        if is_git_ignored(repo_path, &resolved) {
+            return Err(format!(
+                "Refused: {} resolves to git-ignored {}, which may hold local secrets.",
+                relative_path, resolved
+            ));
         }
     }
 
@@ -725,20 +734,45 @@ fn execute_get_file_history(
 
 /// Get diff for staged, unstaged, or a specific commit.
 fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String, String> {
-    let args = match kind {
-        "staged" => vec!["diff", "--cached"],
-        "unstaged" => vec!["diff"],
+    // The filter finds files by git's own headers, so nothing in the user's
+    // configuration may change how those are written.
+    const PLAIN_DIFF: [&str; 5] = [
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    let (command, target): (&str, Vec<String>) = match kind {
+        "staged" => ("diff", vec!["--cached".into()]),
+        "unstaged" => ("diff", Vec::new()),
         "commit" => {
             if commit.is_empty() {
                 return Err("Commit SHA required when kind='commit'".to_string());
             }
-            if commit.starts_with('-') {
+            // A colon reaches a blob or tree object spec (`HEAD:.env`, `:.env`),
+            // which would make `git show` print file contents without a
+            // `diff --git` section for the filter to withhold.
+            if commit.starts_with('-') || commit.contains(':') {
                 return Err(format!("Invalid commit ref: {}", commit));
             }
-            // `--end-of-options` stops git from interpreting the revision as an
-            // option flag while still treating it as a revision (not a pathspec,
-            // which is what a bare `--` would force).
-            vec!["show", "--end-of-options", commit]
+            // Resolve the argument to a commit first so a blob, tree or tag
+            // cannot reach `git show` as something other than a commit diff.
+            let resolved = git_command()
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{commit}^{{commit}}"),
+                ])
+                .current_dir(repo_path)
+                .output()
+                .map_err(|e| format!("Failed to resolve commit: {}", e))?;
+            if !resolved.status.success() {
+                return Err(format!("Not a commit ref: {}", commit));
+            }
+            let sha = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+            ("show", vec!["--end-of-options".into(), sha])
         }
         _ => {
             return Err(format!(
@@ -749,7 +783,9 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
     };
 
     let output = git_command()
-        .args(&args)
+        .arg(command)
+        .args(PLAIN_DIFF)
+        .args(&target)
         .current_dir(repo_path)
         .output()
         .map_err(|e| format!("Failed to run git diff: {}", e))?;
@@ -765,6 +801,15 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
         return Ok(format!("No {} changes", kind));
     }
 
+    // A clean merge or an empty commit has a message and no files. The commit
+    // was resolved above, so there is no file content here to hold back.
+    if kind == "commit" && split_unified_diff(&stdout).1.is_empty() {
+        return Ok(format!(
+            "{}\n[no file changes of its own: a merge or an empty commit]\n",
+            safe_truncate(&stdout, MAX_DIFF_SIZE / 4).trim_end()
+        ));
+    }
+
     Ok(filter_diff_output(repo_path, &stdout))
 }
 
@@ -774,6 +819,11 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
 /// very content the prompt had just kept back.
 fn filter_diff_output(repo_path: &Path, output: &str) -> String {
     let (preamble, mut files) = split_unified_diff(output);
+    // Output with no file sections is not a diff — `git show` on a blob or tree
+    // prints raw content under a small header. Never hand it through verbatim.
+    if files.is_empty() {
+        return "[diff withheld: git output did not contain a file diff]\n".to_string();
+    }
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     let generated = rgitui_git::linguist_generated_paths(repo_path, &paths);
     for file in &mut files {
@@ -1144,6 +1194,174 @@ mod tests {
         assert!(!output.contains("checksum"), "{output}");
         assert!(output.contains("[.env: 1 lines changed, content withheld]"));
         assert!(output.contains("+fn main() {}"));
+    }
+
+    #[test]
+    fn the_diff_tool_refuses_blob_specs_and_keeps_commit_diffs_filtered() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::write(dir.path().join("Cargo.lock"), "checksum = \"abc\"\n").unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "-f", ".env", "Cargo.lock", "main.rs"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let blob = git(&["rev-parse", "HEAD:.env"]).trim().to_string();
+
+        for spec in [":.env", "HEAD:.env", blob.as_str()] {
+            let error = execute_get_diff(dir.path(), "commit", spec).unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("TOKEN"), "{error}");
+        }
+
+        // Even output that is not a file diff is withheld rather than passed on.
+        let blob_output = filter_diff_output(dir.path(), "TOKEN=hunter2\nmore secret\n");
+        assert!(!blob_output.contains("hunter2"), "{blob_output}");
+
+        let output = execute_get_diff(dir.path(), "commit", &commit).unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(!output.contains("checksum"), "{output}");
+        assert!(output.contains("[.env: 1 lines changed, content withheld]"));
+        assert!(output.contains("[Cargo.lock: 1 lines changed, lockfile, content omitted]"));
+        assert!(output.contains("+fn main() {}"), "{output}");
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> bool {
+        git_command()
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git")
+            .status
+            .success()
+    }
+
+    /// A repository on `main` with a branch `side`, whose `.env` differ.
+    fn repo_with_diverged_secrets() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let commit = |content: &str, message: &str| {
+            fs::write(path.join(".env"), content).unwrap();
+            assert!(run_git(path, &["add", "-f", "."]));
+            assert!(run_git(path, &["commit", "-qm", message]));
+        };
+        assert!(run_git(path, &["init", "-q", "-b", "main"]));
+        fs::write(path.join("a.txt"), "a\n").unwrap();
+        commit("TOKEN=base\n", "base");
+        assert!(run_git(path, &["checkout", "-qb", "side"]));
+        commit("TOKEN=hunter2side\n", "side");
+        assert!(run_git(path, &["checkout", "-q", "main"]));
+        commit("TOKEN=hunter2main\n", "main");
+        dir
+    }
+
+    #[test]
+    fn a_conflicted_secret_is_withheld_from_the_diff_tool() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        assert!(!run_git(path, &["merge", "side"]), "the merge must stop");
+        fs::write(path.join("a.txt"), "a\nb\n").unwrap();
+
+        let output = execute_get_diff(path, "unstaged", "").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(output.contains("[.env: "), "{output}");
+        assert!(output.contains("+b"), "{output}");
+
+        // Resolved and committed, the merge is a combined diff as well.
+        fs::write(path.join(".env"), "TOKEN=hunter2merged\n").unwrap();
+        assert!(run_git(path, &["add", "-f", "."]));
+        assert!(run_git(path, &["commit", "-qm", "merge side"]));
+        let output = execute_get_diff(path, "commit", "HEAD").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(output.contains("merge side"), "{output}");
+    }
+
+    #[test]
+    fn a_clean_merge_commit_still_shows_its_message() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        assert!(run_git(
+            path,
+            &["merge", "-q", "-s", "ours", "-m", "merge side", "side"]
+        ));
+        let output = execute_get_diff(path, "commit", "HEAD").unwrap();
+        assert!(output.contains("merge side"), "{output}");
+        assert!(output.contains("no file changes of its own"), "{output}");
+    }
+
+    #[test]
+    fn git_configuration_cannot_hide_a_secret_from_the_filter() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        for (key, value) in [("color.ui", "always"), ("diff.noprefix", "true")] {
+            assert!(run_git(path, &["config", key, value]));
+        }
+        fs::write(path.join(".env"), "TOKEN=hunter2new\n").unwrap();
+        fs::write(path.join("a.txt"), "a\nb\n").unwrap();
+        let output = execute_get_diff(path, "unstaged", "").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(output.contains("[.env: 2 lines changed"), "{output}");
+        assert!(output.contains("+b"), "{output}");
+    }
+
+    /// A symlink committed to the repository can point at a file the
+    /// repository ignores, typically where a local secret lives. The name
+    /// check sees only the innocent link name, so the resolved target has to
+    /// be checked against the ignore rules too.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_symlink_to_a_git_ignored_file_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".gitignore"), "local-secret.txt\n").unwrap();
+        fs::write(
+            dir.path().join("local-secret.txt"),
+            "TOKEN=super-secret-value\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("local-secret.txt", dir.path().join("tracked-link")).unwrap();
+        git(&["add", ".gitignore", "tracked-link"]);
+
+        let error = execute_get_file_content(dir.path(), "tracked-link").unwrap_err();
+        assert!(error.contains("Refused"), "{error}");
+        assert!(error.contains("git-ignored"), "{error}");
+        assert!(!error.contains("super-secret-value"), "{error}");
     }
 
     #[test]

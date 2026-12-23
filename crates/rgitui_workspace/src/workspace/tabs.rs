@@ -200,7 +200,9 @@ impl Workspace {
                     proj.repo_path().to_path_buf(),
                 )
             };
-            crate::avatar_resolver::resolve_avatars(authors, cx);
+            if rgitui_ui::avatars_enabled(cx) {
+                crate::avatar_resolver::resolve_avatars(authors, cx);
+            }
             let worktree_graph_infos = super::events::build_worktree_graph_infos(&worktrees);
             let head_detached = project.read(cx).is_head_detached();
             let on_github = crate::github_remote::GithubRemotes::new(&remotes)
